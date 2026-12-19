@@ -13,6 +13,16 @@ Built for non-technical founders, operations leads, and lean startups who have r
 5. **Model Heartbeat (End-to-End Telemetry & Retrain Loop):** Tracks p50/p95 latency, live vs. eval confidence drop, Total Variation class distribution drift, estimated cost saved vs. a frontier LLM, and inline human feedback (`✓ Correct` / `✎ Fix Label`) that feeds directly into **one-click `v(N+1)` retraining** on the exact same frozen eval set.
 6. **Extensible `TrainerAdapter`:** Subclass `modelpulse.trainer.TrainerAdapter` to plug in external LLM fine-tuning providers (Unsloth, Together, OpenAI-compatible) while keeping the same dataset health, frozen eval, and live telemetry loop.
 
+## Studio Walkthrough
+
+| 1. Drop & Inspect (Data Health) | 2. Train & Compare (Verdict & Leaderboard) |
+| --- | --- |
+| ![Drop & Inspect](docs/screenshots/01-drop-and-health.png) | ![Train & Compare](docs/screenshots/02-train-and-verdict.png) |
+
+| 3. Playground & REST API | 4. Model Heartbeat (Telemetry & Drift) |
+| --- | --- |
+| ![Playground & API](docs/screenshots/03-playground.png) | ![Model Heartbeat](docs/screenshots/04-telemetry-heartbeat.png) |
+
 ## Quickstart (Local)
 
 ### 1. Backend (FastAPI + SQLite, CPU-only)
