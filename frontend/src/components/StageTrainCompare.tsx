@@ -7,6 +7,7 @@ import {
   ArrowRight,
   CheckCircle2,
   Cpu,
+  Download,
   Loader2,
   Sparkles,
   Trophy,
@@ -22,7 +23,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import type { DatasetDetail, ModelDetail } from "@/lib/api";
+import { api, type DatasetDetail, type ModelDetail } from "@/lib/api";
 
 interface StageTrainCompareProps {
   dataset: DatasetDetail | null;
@@ -36,6 +37,7 @@ const TASK_LABELS: Record<string, string> = {
   text_classification: "Text Classification",
   tabular_classification: "Tabular Classification",
   tabular_regression: "Tabular Regression",
+  json_extraction: "Structured JSON Extraction",
 };
 
 export function StageTrainCompare({
@@ -96,6 +98,20 @@ export function StageTrainCompare({
       isBaseline: c.is_baseline,
     })) ?? [];
 
+  const primaryColHeader =
+    model?.task_type === "json_extraction"
+      ? "Field-F1"
+      : model?.task_type === "tabular_regression"
+        ? "R²"
+        : "Macro-F1";
+
+  const secondaryColHeader =
+    model?.task_type === "json_extraction"
+      ? "Exact JSON"
+      : model?.task_type === "tabular_regression"
+        ? "MAE"
+        : "Accuracy";
+
   return (
     <div className="space-y-6">
       {/* Configuration Bar */}
@@ -124,7 +140,7 @@ export function StageTrainCompare({
             )}
           </div>
           <p className="text-xs text-slate-500">
-            Trains 4 CPU candidates against a simple baseline on a frozen held-out eval split (zero GPU cost).
+            Benchmarks CPU specialist models against a simple baseline on a frozen eval split — zero GPU required.
           </p>
         </div>
 
@@ -156,12 +172,13 @@ export function StageTrainCompare({
       {/* Verdict + Benchmark Results */}
       {model && (
         <>
-          {/* Plain-English Verdict Banner */}
           <div
             className={`rounded-2xl border p-6 flex flex-col md:flex-row md:items-center justify-between gap-4 ${verdictStyle.wrap}`}
           >
             <div className="flex items-start gap-4">
-              <div className={`px-2.5 py-1 rounded-lg text-[11px] font-bold tracking-wider shrink-0 mt-0.5 ${verdictStyle.badge}`}>
+              <div
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold tracking-wider shrink-0 mt-0.5 ${verdictStyle.badge}`}
+              >
                 {verdictStyle.label}
               </div>
               <div>
@@ -178,6 +195,34 @@ export function StageTrainCompare({
                 <div className="text-[10px] uppercase text-slate-500">Version</div>
                 <div className="font-bold text-slate-900">v{model.version}</div>
               </div>
+            </div>
+          </div>
+
+          {/* 1-Click GPU / LLM Fine-Tuning Export Bar */}
+          <div className="rounded-2xl bg-slate-900 text-white p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-xs">
+            <div>
+              <div className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
+                Graduate to GPU LLM Fine-Tuning (Zero Lock-In)
+              </div>
+              <p className="text-xs text-slate-300 mt-0.5">
+                Export your cleaned train split + frozen eval JSONL + ready-to-run Unsloth/TRL script &amp; eval harness for Together, Fireworks, or Ollama.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {(["chat", "alpaca", "sharegpt"] as const).map((fmt) => (
+                <a
+                  key={fmt}
+                  href={api.exportBundleUrl(dataset.id, fmt)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-indigo-600 text-xs font-semibold text-white border border-slate-700 transition"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {fmt === "chat"
+                    ? "Chat JSONL + Unsloth"
+                    : fmt === "alpaca"
+                      ? "Alpaca Bundle"
+                      : "ShareGPT Bundle"}
+                </a>
+              ))}
             </div>
           </div>
 
@@ -213,12 +258,8 @@ export function StageTrainCompare({
                   <thead className="text-slate-500 border-b border-slate-100">
                     <tr>
                       <th className="py-2 pr-3 font-semibold">Candidate</th>
-                      <th className="py-2 px-3 font-semibold">
-                        {model.task_type === "tabular_regression" ? "R²" : "Macro-F1"}
-                      </th>
-                      <th className="py-2 px-3 font-semibold">
-                        {model.task_type === "tabular_regression" ? "MAE" : "Accuracy"}
-                      </th>
+                      <th className="py-2 px-3 font-semibold">{primaryColHeader}</th>
+                      <th className="py-2 px-3 font-semibold">{secondaryColHeader}</th>
                       <th className="py-2 pl-3 font-semibold text-right">Latency</th>
                     </tr>
                   </thead>

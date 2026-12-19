@@ -226,6 +226,156 @@ def build_startup_churn_signals() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+
+def build_openai_4o_mini_migration() -> pd.DataFrame:
+    """Build 96 OpenAI Chat-JSONL records and parse them through the Chat-JSONL importer."""
+    import json
+
+    from modelpulse.ingestion import parse_jsonl
+
+    sys_msg = (
+        "Route incoming SaaS enterprise messages into exactly one queue: "
+        "refund_request, upgrade_inquiry, technical_outage, or security_compliance."
+    )
+    groups: dict[str, list[str]] = {
+        "refund_request": [
+            "We were double-billed $499 on invoice #{n} and need an immediate refund to our corporate card.",
+            "Our team canceled last Tuesday but was still charged for the monthly Pro subscription.",
+            "Please refund the accidental 10-seat add-on charge from yesterday's checkout.",
+            "Finance spotted a duplicate Stripe debit of $199 for workspace #{n}; please reimburse.",
+            "We downgraded to Free two weeks ago yet our Visa was still billed $299 today.",
+            "Requesting a prorated refund for unused annual seats after our restructuring.",
+        ],
+        "upgrade_inquiry": [
+            "We want to upgrade from Growth to Enterprise for 85 seats with Net-30 annual invoicing.",
+            "Can you send a quote for adding dedicated VPC peering and 5M monthly API calls?",
+            "Looking to expand our Startup plan to 40 users and unlock custom SLA guarantees.",
+            "Our CFO approved moving to an annual Enterprise contract—who handles procurement?",
+            "What is the volume discount for 120 seats on the Scale tier paid yearly?",
+            "We need higher rate limits and priority support—please quote the Pro-to-Enterprise jump.",
+        ],
+        "technical_outage": [
+            "Production API endpoint /v2/infer is returning 503 Service Unavailable across us-east-1.",
+            "All webhook deliveries stopped firing 20 minutes ago and our customer queue is backing up.",
+            "Dashboard login is throwing 502 Bad Gateway for every user in our organization.",
+            "Severe latency spike: p95 inference jumped from 15ms to 9 seconds since 14:00 UTC.",
+            "Database sync pipeline crashed with connection timeout and stalled all batch jobs.",
+            "Complete outage on the EU regional cluster—status page still says green but requests fail.",
+        ],
+        "security_compliance": [
+            "Please share your latest SOC 2 Type II report and penetration test summary for vendor review.",
+            "Our legal team needs a signed GDPR Data Processing Addendum (DPA) with EU residency.",
+            "Do you support HIPAA BAA agreements and customer-managed KMS encryption keys?",
+            "Security questionnaire: how long are inference payloads retained and can PII be redacted?",
+            "Need ISO 27001 certification documents and subprocessor list before onboarding.",
+            "Can we enforce Okta SAML SSO and IP allowlisting across all production workspaces?",
+        ],
+    }
+
+    lines: list[str] = []
+    idx = 200
+    for rep in range(4):
+        for label, templates in groups.items():
+            for tmpl in templates:
+                suffix = ["", " Urgent.", " Thanks!", " Please advise."][rep]
+                rec = {
+                    "messages": [
+                        {"role": "system", "content": sys_msg},
+                        {"role": "user", "content": tmpl.format(n=idx) + suffix},
+                        {"role": "assistant", "content": label},
+                    ]
+                }
+                lines.append(json.dumps(rec))
+                idx += 3
+
+    rng = random.Random(101)
+    rng.shuffle(lines)
+    raw = "\n".join(lines).encode("utf-8")
+    return parse_jsonl(raw, "openai_4o_mini_finetune.jsonl")
+
+
+def build_unlabeled_customer_feedback() -> pd.DataFrame:
+    """Build 36 raw unlabeled customer notes (only 'text' column) for Auto-Label Studio."""
+    notes = [
+        "We were double-charged on our Visa card for the March invoice and need a refund.",
+        "The CSV export crashes with a 500 Internal Server Error whenever a date filter is applied.",
+        "Would love native Okta SAML SSO support so our security team can approve rollout.",
+        "Locked out of my account after switching phones and losing 2FA authenticator codes.",
+        "Please resend the Q3 VAT tax receipt PDF for our accounting close.",
+        "Charts render completely blank on mobile Chrome when rotating to landscape.",
+        "Can you add a scheduled weekly PDF KPI digest emailed every Monday morning?",
+        "Password reset emails are not arriving in my inbox or spam folder.",
+        "Need to update our billing address and add PO number PO-8821 to invoices.",
+        "Webhook deliveries are firing twice for every order_created event since yesterday.",
+        "Supporting Terraform provider management for workspaces would save our infra team hours.",
+        "New hire accepted the invite link but gets 403 Forbidden on login.",
+        "Payment failed on our corporate card even though the credit limit is clear.",
+        "Safari freezes for 10 seconds whenever switching projects in dark mode.",
+        "Please add Slack slash commands to query live model drift metrics.",
+        "Our workspace owner left the company and we need to transfer admin ownership.",
+        "Why did our usage overage fee jump by $140 when API traffic stayed flat?",
+        "Pagination skips row 51 when moving from page 1 to page 2 on the audit log.",
+        "It would be huge if we could connect directly to Snowflake and BigQuery.",
+        "Magic login link expires immediately with token already used before clicking.",
+        "Can we switch from monthly credit card billing to annual Net-30 invoicing?",
+        "Uploading a 12MB PDF hangs at 99% and throws a JSON parse error in the console.",
+        "Would appreciate an audit log export to S3 in JSONL format for SOC 2.",
+        "Two analysts lost edit permissions after the team role migration last night.",
+        "We applied the startup discount code at checkout but full $299 was billed.",
+        "Date picker shifts every selected date back by one day for UTC+5:30 users.",
+        "Can we customize the brand logo and colors on client-facing status pages?",
+        "Can you revoke all active API keys for a laptop stolen at the airport?",
+        "Need a W-9 form and updated receipt showing our new legal entity name.",
+        "Bulk delete button stays disabled even after selecting 15 rows.",
+        "Adding a dark mode toggle that respects OS theme would make ops much nicer.",
+        "Google SSO says account already exists with email/password and refuses to link.",
+        "Please prorate our mid-cycle upgrade to Pro instead of billing a full month.",
+        "Memory usage spikes to 4GB when leaving the live telemetry log open for an hour.",
+        "A sandbox staging environment separate from production would let us test safely.",
+        "My invite link expired after 48 hours; please resend access to production.",
+    ]
+    return pd.DataFrame([{"text": n} for n in notes])
+
+
+def build_invoice_json_extraction() -> pd.DataFrame:
+    """Build 60 realistic invoice/receipt snippets mapped to schema-validated JSON targets."""
+    import json
+
+    vendors = [
+        ("Stripe", "payments"),
+        ("AWS", "cloud"),
+        ("Vercel", "cloud"),
+        ("Datadog", "observability"),
+        ("Figma", "design"),
+        ("Linear", "productivity"),
+    ]
+    currencies = [("$", "USD"), ("€", "EUR"), ("£", "GBP")]
+    templates = [
+        "Invoice from {vendor} on {date} for {sym}{amt} ({cur}) — monthly {cat} subscription.",
+        "Receipt #{n}: Paid {vendor} {sym}{amt} {cur} for {cat} usage billed {date}.",
+        "{vendor} statement ({date}): Total due {sym}{amt} {cur} covering {cat} seats.",
+    ]
+    rng = random.Random(303)
+    rows: list[dict[str, str]] = []
+    for i in range(60):
+        vendor, cat = vendors[i % len(vendors)]
+        sym, cur = currencies[i % len(currencies)]
+        amt = round(rng.uniform(29.0, 1490.0), 2)
+        month = (i % 12) + 1
+        day = (i % 27) + 1
+        date = f"2026-{month:02d}-{day:02d}"
+        tmpl = templates[i % len(templates)]
+        text = tmpl.format(vendor=vendor, date=date, sym=sym, amt=f"{amt:.2f}", cur=cur, cat=cat, n=5000 + i)
+        target_obj = {
+            "vendor": vendor,
+            "amount": amt,
+            "currency": cur,
+            "category": cat,
+        }
+        rows.append({"document_text": text, "extracted_json": json.dumps(target_obj, sort_keys=True)})
+    return pd.DataFrame(rows)
+
+
 SAMPLE_REGISTRY = {
     "saas-support-tickets": {
         "name": "SaaS Support Tickets",
@@ -248,5 +398,38 @@ SAMPLE_REGISTRY = {
         "target_column": "churn_risk",
         "task_type": "tabular_classification",
         "builder": build_startup_churn_signals,
+    },
+    "openai-4o-mini-migration": {
+        "name": "OpenAI 4o-mini Migration (Chat JSONL)",
+        "filename": "openai_4o_mini_finetune.jsonl",
+        "description": (
+            "96 OpenAI Chat-JSONL fine-tune records flattened automatically so displaced "
+            "gpt-4o-mini users can benchmark a fast, zero-GPU open replacement."
+        ),
+        "target_column": "target",
+        "task_type": "text_classification",
+        "builder": build_openai_4o_mini_migration,
+    },
+    "unlabeled-customer-feedback": {
+        "name": "Unlabeled Raw Customer Notes",
+        "filename": "raw_customer_notes.txt",
+        "description": (
+            "36 completely unlabeled customer notes to test Auto-Labeling + "
+            "Keyboard Rapid Human Review Studio in 10 seconds."
+        ),
+        "target_column": None,
+        "task_type": None,
+        "builder": build_unlabeled_customer_feedback,
+    },
+    "invoice-json-extraction": {
+        "name": "Invoice Structured JSON Extraction",
+        "filename": "invoices_extraction.jsonl",
+        "description": (
+            "60 raw invoice snippets mapped to schema-validated JSON "
+            "(vendor, amount, currency, category) scored by Field-F1 & Exact Match."
+        ),
+        "target_column": "extracted_json",
+        "task_type": "json_extraction",
+        "builder": build_invoice_json_extraction,
     },
 }

@@ -35,7 +35,13 @@ from sklearn.svm import LinearSVC
 
 from modelpulse.config import get_artifacts_dir
 from modelpulse.db import dumps, get_conn, loads
-from modelpulse.health import analyze_health
+from modelpulse.extraction import (
+    MajorityJsonBaseline,
+    StructuredJsonExtractor,
+    evaluate_json_extraction,
+    is_json_extraction_target,
+)
+from modelpulse.health import META_COLS, analyze_health
 from modelpulse.schemas import CandidateResult, ErrorExample, ModelDetail
 
 
@@ -59,13 +65,7 @@ class TrainingOutcome:
 
 
 class TrainerAdapter(ABC):
-    """Extensible interface for plugging in external LLM fine-tuning adapters.
-
-    External providers (e.g., Unsloth local GPU, Together AI, Fireworks, or
-    OpenAI-compatible SFT endpoints) can subclass TrainerAdapter and plug into
-    the exact same dataset ingestion, frozen eval split, verdict, and live
-    Model Heartbeat telemetry loop.
-    """
+    """Extensible interface for plugging in external LLM fine-tuning adapters."""
 
     name: str = "base"
 
@@ -86,19 +86,19 @@ class TrainerAdapter(ABC):
 
 
 def _detect_task_type(df: pd.DataFrame, target_column: str) -> str:
+    if is_json_extraction_target(df[target_column]):
+        return "json_extraction"
     health = analyze_health(df, target_column=target_column)
-    if health.suggested_task:
-        target_prof = next((c for c in health.columns if c.name == target_column), None)
-        feat_profs = [
-            c
-            for c in health.columns
-            if c.name != target_column and c.name.lower() != "source_file"
-        ]
-        if target_prof and target_prof.inferred_type == "numeric" and target_prof.unique_count > 12:
-            return "tabular_regression"
-        if any(c.inferred_type == "text" for c in feat_profs) and len(feat_profs) <= 3:
-            return "text_classification"
-        return "tabular_classification"
+    target_prof = next((c for c in health.columns if c.name == target_column), None)
+    feat_profs = [
+        c
+        for c in health.columns
+        if c.name != target_column and c.name.lower() not in META_COLS
+    ]
+    if target_prof and target_prof.inferred_type == "numeric" and target_prof.unique_count > 12:
+        return "tabular_regression"
+    if any(c.inferred_type == "text" for c in feat_profs) and len(feat_profs) <= 3:
+        return "text_classification"
     return "tabular_classification"
 
 
@@ -116,10 +116,12 @@ def _row_preview(row: pd.Series, feature_columns: list[str]) -> str:
 
 
 def _predict_with_confidence(
-    pipeline: Any, X: Any, is_classification: bool
+    pipeline: Any, X: Any, task_type: str
 ) -> tuple[np.ndarray, np.ndarray]:
+    if hasattr(pipeline, "predict_with_confidence"):
+        return pipeline.predict_with_confidence(X)
     preds = pipeline.predict(X)
-    if not is_classification:
+    if task_type in ("tabular_regression", "json_extraction"):
         return preds, np.full(len(preds), 0.85, dtype=float)
     if hasattr(pipeline, "predict_proba"):
         try:
@@ -132,7 +134,7 @@ def _predict_with_confidence(
 
 
 class LocalSpecialistAdapter(TrainerAdapter):
-    """Zero-GPU CPU specialist trainer for text and tabular tasks."""
+    """Zero-GPU CPU specialist trainer for text, tabular, regression, and JSON extraction."""
 
     name = "local-cpu-specialist"
 
@@ -141,6 +143,7 @@ class LocalSpecialistAdapter(TrainerAdapter):
             "text_classification",
             "tabular_classification",
             "tabular_regression",
+            "json_extraction",
         )
 
     def _build_tabular_preprocessor(
@@ -186,7 +189,8 @@ class LocalSpecialistAdapter(TrainerAdapter):
         target_column: str,
         task_type: str,
     ) -> TrainingOutcome:
-        is_clf = task_type != "tabular_regression"
+        is_clf = task_type in ("text_classification", "tabular_classification")
+        is_json = task_type == "json_extraction"
         warnings: list[str] = []
 
         zero_var_cols = [
@@ -197,16 +201,36 @@ class LocalSpecialistAdapter(TrainerAdapter):
                 f"Zero-variance feature(s) detected and down-weighted: {', '.join(zero_var_cols)}."
             )
 
-        if task_type == "text_classification":
+        if is_json:
             X_train: Any = _combine_text_columns(train_df, feature_columns)
             X_eval: Any = _combine_text_columns(eval_df, feature_columns)
+            y_train = train_df[target_column].astype(str)
+            y_eval = eval_df[target_column].astype(str)
+            candidate_specs: list[tuple[str, str, bool, Any]] = [
+                ("Majority-Field Baseline", "Baseline", True, MajorityJsonBaseline()),
+                (
+                    "TF-IDF Per-Field Extractor",
+                    "Neural-Free Classifier",
+                    False,
+                    StructuredJsonExtractor(use_rules=False),
+                ),
+                (
+                    "Hybrid Schema + TF-IDF Extractor",
+                    "Structured JSON",
+                    False,
+                    StructuredJsonExtractor(use_rules=True),
+                ),
+            ]
+        elif task_type == "text_classification":
+            X_train = _combine_text_columns(train_df, feature_columns)
+            X_eval = _combine_text_columns(eval_df, feature_columns)
             y_train = train_df[target_column].astype(str)
             y_eval = eval_df[target_column].astype(str)
 
             min_class_count = int(y_train.value_counts().min())
             cv_folds = max(2, min(3, min_class_count))
 
-            candidate_specs: list[tuple[str, str, bool, Any]] = [
+            candidate_specs = [
                 (
                     "Majority Baseline",
                     "Baseline",
@@ -420,19 +444,22 @@ class LocalSpecialistAdapter(TrainerAdapter):
             ]
 
         fitted: list[tuple[CandidateResult, Any, np.ndarray, np.ndarray]] = []
-        primary_name = "macro_f1" if is_clf else "r2"
-        secondary_name = "accuracy" if is_clf else "mae"
+        primary_name = "field_f1" if is_json else ("macro_f1" if is_clf else "r2")
+        secondary_name = "exact_match" if is_json else ("accuracy" if is_clf else "mae")
 
         for name, family, is_baseline, pipe in candidate_specs:
             try:
                 pipe.fit(X_train, y_train)
                 t0 = time.perf_counter()
-                eval_preds, eval_confs = _predict_with_confidence(pipe, X_eval, is_clf)
+                eval_preds, eval_confs = _predict_with_confidence(pipe, X_eval, task_type)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 avg_lat = round(elapsed_ms / max(len(eval_df), 1), 3)
-                train_preds, _ = _predict_with_confidence(pipe, X_train, is_clf)
+                train_preds, _ = _predict_with_confidence(pipe, X_train, task_type)
 
-                if is_clf:
+                if is_json:
+                    p_metric, s_metric = evaluate_json_extraction(y_eval, eval_preds)
+                    t_metric, _ = evaluate_json_extraction(y_train, train_preds)
+                elif is_clf:
                     p_metric = float(f1_score(y_eval, eval_preds, average="macro", zero_division=0))
                     s_metric = float(accuracy_score(y_eval, eval_preds))
                     t_metric = float(
@@ -508,8 +535,8 @@ class LocalSpecialistAdapter(TrainerAdapter):
                 f"{base_res.primary_metric:.1%} for {base_res.name}. Check label quality, add more "
                 "examples, or prompt a frontier LLM instead of deploying this model."
             )
-        elif (is_clf and (lift < 0.08 or best_res.primary_metric < 0.55)) or (
-            not is_clf and best_res.primary_metric < 0.25
+        elif ((is_clf or is_json) and (lift < 0.08 or best_res.primary_metric < 0.55)) or (
+            task_type == "tabular_regression" and best_res.primary_metric < 0.25
         ):
             verdict_level = "caution"
             verdict_title = "Marginal gain over baseline — consider prompting a frontier LLM"
@@ -522,7 +549,14 @@ class LocalSpecialistAdapter(TrainerAdapter):
         else:
             verdict_level = "ship"
             verdict_title = f"Ready to ship — beats baseline by +{lift * 100:.1f} pts"
-            if is_clf:
+            if is_json:
+                verdict_summary = (
+                    f"{best_res.name} achieved {best_res.primary_metric:.1%} Field-F1 and "
+                    f"{best_res.secondary_metric:.1%} Exact JSON Match on the frozen eval set "
+                    f"(vs {base_res.primary_metric:.1%} Field-F1 for {base_res.name}) at "
+                    f"{best_res.avg_latency_ms:.2f} ms/document on CPU."
+                )
+            elif is_clf:
                 verdict_summary = (
                     f"{best_res.name} achieved {best_res.primary_metric:.1%} Macro-F1 and "
                     f"{best_res.secondary_metric:.1%} accuracy on the frozen held-out eval set "
@@ -538,7 +572,7 @@ class LocalSpecialistAdapter(TrainerAdapter):
 
         error_gallery: list[ErrorExample] = []
         eval_reset = eval_df.reset_index(drop=True)
-        if is_clf:
+        if is_clf or is_json:
             for idx in range(len(eval_reset)):
                 true_lbl = str(y_eval.iloc[idx])
                 pred_lbl = str(best_preds[idx])
@@ -629,7 +663,7 @@ def _get_or_create_frozen_eval_indices(
     all_indices = list(range(len(df)))
     test_size = max(4, min(int(round(len(df) * 0.2)), len(df) // 2))
     stratify_y = None
-    if task_type != "tabular_regression":
+    if task_type in ("text_classification", "tabular_classification"):
         y_counts = df[target_column].astype(str).value_counts()
         if len(y_counts) >= 2 and int(y_counts.min()) >= 2 and test_size >= len(y_counts):
             stratify_y = df[target_column].astype(str)
@@ -718,7 +752,7 @@ def train_model_for_dataset(
         _detect_task_type(df, target_column) if task_type == "auto" else task_type
     )
     feature_columns = [
-        c for c in df.columns if c != target_column and str(c).lower() != "source_file"
+        c for c in df.columns if c != target_column and str(c).lower() not in META_COLS
     ]
     if not feature_columns:
         raise ValueError("No feature columns available for training.")

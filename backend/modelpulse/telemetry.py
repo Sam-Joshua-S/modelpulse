@@ -1,4 +1,4 @@
-"""End-to-End Inference, Telemetry, Drift Detection, Retrain & HTML Report."""
+"""End-to-End Inference, Telemetry, PII Redaction, Drift Webhooks, Retrain & HTML Report."""
 
 from __future__ import annotations
 
@@ -14,6 +14,12 @@ import numpy as np
 import pandas as pd
 
 from modelpulse.db import dumps, get_conn, loads
+from modelpulse.enterprise import (
+    get_enterprise_settings,
+    maybe_fire_drift_webhook,
+    redact_pii_dict,
+    redact_pii_text,
+)
 from modelpulse.schemas import (
     ModelDetail,
     PredictResponse,
@@ -42,7 +48,7 @@ def _normalize_input(
     if isinstance(raw_input, str):
         return {feature_columns[0]: raw_input}
     if len(feature_columns) == 1 and feature_columns[0] not in raw_input:
-        val = raw_input.get("text") or next(iter(raw_input.values()), "")
+        val = raw_input.get("text") or raw_input.get("prompt") or next(iter(raw_input.values()), "")
         return {feature_columns[0]: str(val)}
     return {col: raw_input.get(col) for col in feature_columns}
 
@@ -68,10 +74,9 @@ def run_prediction(
     feature_columns: list[str] = artifact["feature_columns"]
 
     input_dict = _normalize_input(raw_input, feature_columns)
-    preview = _preview_input(input_dict, feature_columns)
 
     t0 = time.perf_counter()
-    if task_type == "text_classification":
+    if task_type in ("text_classification", "json_extraction"):
         if len(feature_columns) == 1:
             X: Any = [str(input_dict.get(feature_columns[0], "") or "")]
         else:
@@ -80,28 +85,39 @@ def run_prediction(
     else:
         X = pd.DataFrame([input_dict], columns=feature_columns)
 
-    pred_raw = pipeline.predict(X)[0]
-    prediction = (
-        f"{float(pred_raw):.2f}" if task_type == "tabular_regression" else str(pred_raw)
-    )
-
     probabilities: dict[str, float] = {}
-    if task_type != "tabular_regression" and hasattr(pipeline, "predict_proba"):
-        probs = pipeline.predict_proba(X)[0]
-        classes = list(pipeline.classes_)
-        probabilities = {
-            str(cls): round(float(prob), 4)
-            for cls, prob in sorted(
-                zip(classes, probs, strict=True), key=lambda x: x[1], reverse=True
-            )
-        }
-        confidence = round(float(np.max(probs)), 4)
+    if task_type == "json_extraction" and hasattr(pipeline, "predict_with_confidence"):
+        preds_arr, confs_arr = pipeline.predict_with_confidence(X)
+        prediction = str(preds_arr[0])
+        confidence = round(float(confs_arr[0]), 4)
     else:
-        confidence = 0.85
+        pred_raw = pipeline.predict(X)[0]
+        prediction = (
+            f"{float(pred_raw):.2f}" if task_type == "tabular_regression" else str(pred_raw)
+        )
+        if task_type != "tabular_regression" and hasattr(pipeline, "predict_proba"):
+            probs = pipeline.predict_proba(X)[0]
+            classes = list(pipeline.classes_)
+            probabilities = {
+                str(cls): round(float(prob), 4)
+                for cls, prob in sorted(
+                    zip(classes, probs, strict=True), key=lambda x: x[1], reverse=True
+                )
+            }
+            confidence = round(float(np.max(probs)), 4)
+        else:
+            confidence = 0.85
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     event_id = f"evt_{uuid.uuid4().hex[:10]}"
     now = datetime.now(UTC).isoformat()
+
+    # Apply optional PII redaction before storing telemetry traces
+    settings = get_enterprise_settings()
+    stored_input = redact_pii_dict(input_dict) if settings.pii_redaction_enabled else input_dict
+    preview = _preview_input(stored_input, feature_columns)
+    if settings.pii_redaction_enabled:
+        preview = redact_pii_text(preview)
 
     with get_conn() as conn:
         conn.execute(
@@ -118,7 +134,7 @@ def run_prediction(
                 model_id,
                 int(row["version"]),
                 preview,
-                dumps(input_dict),
+                dumps(stored_input),
                 prediction,
                 confidence,
                 dumps(probabilities),
@@ -166,6 +182,8 @@ def submit_feedback(
             "SELECT * FROM telemetry_events WHERE id = ?", (event_id,)
         ).fetchone()
 
+    # Evaluate drift & fire webhook if transition to retrain_recommended occurs
+    compute_telemetry_summary(str(updated["model_id"]))
     return _row_to_event(updated)
 
 
@@ -243,7 +261,7 @@ def compute_telemetry_summary(model_id: str) -> TelemetrySummary:
     live_dist = {k: round(v / total, 4) for k, v in live_counts.items()}
 
     all_keys = set(eval_dist.keys()) | set(live_dist.keys())
-    if all_keys and model_row["task_type"] != "tabular_regression":
+    if all_keys and model_row["task_type"] not in ("tabular_regression", "json_extraction"):
         tv_shift = round(
             0.5 * sum(abs(live_dist.get(k, 0.0) - eval_dist.get(k, 0.0)) for k in all_keys),
             4,
@@ -295,6 +313,15 @@ def compute_telemetry_summary(model_id: str) -> TelemetrySummary:
         "; ".join(reasons).capitalize() + "."
         if reasons
         else "Live confidence, latency, and class mix closely match the frozen eval set."
+    )
+
+    maybe_fire_drift_webhook(
+        model_id=model_id,
+        model_version=int(model_row["version"]),
+        drift_status=drift_status,
+        drift_reason=drift_reason,
+        total_requests=total,
+        pending_corrections=corrected_cnt,
     )
 
     num_buckets = min(10, total)
@@ -379,7 +406,11 @@ def retrain_with_corrections(model_id: str) -> RetrainResponse:
         corrections_used=len(extra_rows),
     )
 
-    metric_name = "macro_f1" if prev_model.task_type != "tabular_regression" else "r2"
+    metric_name = (
+        "field_f1"
+        if prev_model.task_type == "json_extraction"
+        else ("r2" if prev_model.task_type == "tabular_regression" else "macro_f1")
+    )
     prev_val = float(prev_model.best_metrics.get(metric_name, 0.0))
     new_val = float(new_model.best_metrics.get(metric_name, 0.0))
     delta = round(new_val - prev_val, 4)
@@ -415,7 +446,6 @@ def activate_model(model_id: str) -> ModelDetail:
 
 
 def render_html_report(model_id: str) -> str:
-    """Generate a clean standalone HTML model & telemetry report."""
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
         if not row:
@@ -433,7 +463,7 @@ def render_html_report(model_id: str) -> str:
         "block": ("#991b1b", "#fee2e2"),
     }
     fg, bg = verdict_colors[model.verdict_level]
-    saved_str = f"${telemetry.estimated_cost_saved_usd:.4f}".replace("\\", "")
+    saved_str = "$" + f"{telemetry.estimated_cost_saved_usd:.4f}"
 
     cand_rows = "".join(
         f"<tr><td>{html.escape(c.name)}{' ★' if c.selected else ''}</td>"

@@ -21,12 +21,12 @@ const STAGE_META: Record<StageKey, { title: string; subtitle: string }> = {
   drop: {
     title: "Drop & Inspect",
     subtitle:
-      "Upload any spreadsheet, document, or labeled archive to run instant Data Health checks.",
+      "Upload labeled or unlabeled files (CSV, XLSX, PDF/OCR, OpenAI Chat-JSONL, ZIP) to run Data Health & Auto-Labeling.",
   },
   train: {
     title: "Train & Compare",
     subtitle:
-      "Benchmark CPU specialist models against a simple baseline on a frozen evaluation split.",
+      "Benchmark CPU specialist models against a baseline on a frozen eval split, or export a GPU fine-tuning bundle.",
   },
   playground: {
     title: "Playground & API",
@@ -39,9 +39,9 @@ const STAGE_META: Record<StageKey, { title: string; subtitle: string }> = {
       "Monitor live confidence, latency, class drift, cost savings, and retrain from human corrections.",
   },
   lineage: {
-    title: "Lineage & Report",
+    title: "Lineage, Guardrails & Report",
     subtitle:
-      "Compare model versions on the same frozen eval set, rollback in one click, or export a shareable brief.",
+      "Manage versions, configure PII redaction & drift webhooks, scrape /metrics, or export a shareable brief.",
   },
 };
 
@@ -155,6 +155,15 @@ export default function HomePage() {
     }
   };
 
+  const handleLabelsSaved = async (updated: DatasetDetail) => {
+    setDataset(updated);
+    setDatasets(await api.listDatasets());
+    notify(
+      "ok",
+      `Saved labels to "${updated.target_column}" — ready to train!`
+    );
+  };
+
   const handleTrain = async (targetColumn: string) => {
     if (!dataset) return;
     setBusy(true);
@@ -243,7 +252,6 @@ export default function HomePage() {
       />
 
       <main className="flex-1 min-w-0">
-        {/* Top Context Header */}
         <header className="sticky top-0 z-20 bg-slate-50/90 backdrop-blur-md border-b border-slate-200/70 px-8 py-4 flex items-center justify-between gap-4">
           <div>
             <h1 className="text-xl font-bold text-slate-900 tracking-tight">
@@ -268,7 +276,6 @@ export default function HomePage() {
           </div>
         </header>
 
-        {/* Toast Notification */}
         {toast && (
           <div className="fixed bottom-6 right-6 z-50">
             <div
@@ -288,7 +295,6 @@ export default function HomePage() {
           </div>
         )}
 
-        {/* Active Stage Body */}
         <div className="max-w-6xl mx-auto px-8 py-7">
           {stage === "drop" && (
             <StageDropInspect
@@ -297,6 +303,7 @@ export default function HomePage() {
               onUpload={handleUpload}
               onLoadSample={handleLoadSample}
               onClean={handleClean}
+              onLabelsSaved={(updated) => void handleLabelsSaved(updated)}
               onNext={() => setStage("train")}
             />
           )}

@@ -1,5 +1,7 @@
-# Backend production image for ModelPulse
+# Backend production image for ModelPulse (includes OCR support)
 FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends     tesseract-ocr poppler-utils     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 

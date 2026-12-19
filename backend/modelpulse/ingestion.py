@@ -1,9 +1,12 @@
-"""Modular Any-File Ingestion Engine with pluggable ParserRegistry."""
+"""Modular Any-File Ingestion Engine: tables, docs, OpenAI Chat-JSONL, images/OCR & ZIP."""
 
 from __future__ import annotations
 
 import io
 import json
+import shutil
+import subprocess
+import tempfile
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -11,6 +14,8 @@ from typing import Any
 
 import docx
 import pandas as pd
+import pytesseract
+from PIL import Image
 from pypdf import PdfReader
 
 ParserFn = Callable[[bytes, str], pd.DataFrame]
@@ -47,12 +52,106 @@ class ParserRegistry:
         df = self._parsers[ext](raw_bytes, filename)
         if df.empty:
             raise ValueError(f"No usable rows could be extracted from '{filename}'.")
-        # Normalize column names
         df.columns = [str(c).strip() or f"col_{i}" for i, c in enumerate(df.columns)]
         return df, ext
 
 
 registry = ParserRegistry()
+
+
+def _flatten_openai_chat_records(records: list[dict[str, Any]]) -> pd.DataFrame | None:
+    """Auto-detect OpenAI fine-tuning Chat-JSONL ({messages: [...]}) and flatten it."""
+    if not records:
+        return None
+    chat_hits = sum(
+        1
+        for r in records[:20]
+        if isinstance(r, dict) and isinstance(r.get("messages"), list)
+    )
+    if chat_hits < max(1, int(min(len(records), 20) * 0.7)):
+        return None
+
+    flattened: list[dict[str, str]] = []
+    for rec in records:
+        msgs = rec.get("messages")
+        if not isinstance(msgs, list):
+            continue
+        sys_parts: list[str] = []
+        user_parts: list[str] = []
+        asst_parts: list[str] = []
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role", "")).lower()
+            content = str(m.get("content", "")).strip()
+            if role == "system":
+                sys_parts.append(content)
+            elif role == "user":
+                user_parts.append(content)
+            elif role == "assistant":
+                asst_parts.append(content)
+        row: dict[str, str] = {
+            "prompt": "\n".join(user_parts).strip(),
+            "target": asst_parts[-1] if asst_parts else "",
+        }
+        if sys_parts:
+            row["system_prompt"] = "\n".join(sys_parts).strip()
+        if row["prompt"]:
+            flattened.append(row)
+
+    return pd.DataFrame(flattened) if flattened else None
+
+
+def _ocr_image_bytes(raw_bytes: bytes, filename: str) -> tuple[str, str]:
+    """Extract text from an image via pytesseract when tesseract is installed; graceful fallback."""
+    img = Image.open(io.BytesIO(raw_bytes))
+    width, height = img.size
+    fmt = img.format or Path(filename).suffix.lstrip(".").upper()
+    if shutil.which("tesseract"):
+        try:
+            extracted = pytesseract.image_to_string(img).strip()
+            if extracted:
+                return extracted, "ocr_ok"
+        except Exception:
+            pass
+    fallback = (
+        f"[Image: {filename} ({width}x{height} {fmt}) — "
+        "install tesseract-ocr to enable automatic OCR text extraction]"
+    )
+    return fallback, "tesseract_not_installed"
+
+
+def _ocr_pdf_page(raw_bytes: bytes, page_num: int) -> str:
+    """Fallback OCR for scanned PDF pages when both pdftoppm and tesseract are available."""
+    if not (shutil.which("pdftoppm") and shutil.which("tesseract")):
+        return ""
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf_path = Path(tmp) / "doc.pdf"
+        pdf_path.write_bytes(raw_bytes)
+        out_prefix = Path(tmp) / "page"
+        try:
+            subprocess.run(
+                [
+                    "pdftoppm",
+                    "-png",
+                    "-f",
+                    str(page_num),
+                    "-l",
+                    str(page_num),
+                    str(pdf_path),
+                    str(out_prefix),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+            pngs = sorted(Path(tmp).glob("page*.png"))
+            if pngs:
+                return pytesseract.image_to_string(Image.open(pngs[0])).strip()
+        except Exception:
+            return ""
+    return ""
 
 
 def _extract_plain_text(raw_bytes: bytes, filename: str) -> str:
@@ -61,8 +160,14 @@ def _extract_plain_text(raw_bytes: bytes, filename: str) -> str:
         return raw_bytes.decode("utf-8", errors="replace").strip()
     if ext == "pdf":
         reader = PdfReader(io.BytesIO(raw_bytes))
-        pages = [page.extract_text() or "" for page in reader.pages]
-        return "\n\n".join(p.strip() for p in pages if p.strip())
+        pages: list[str] = []
+        for idx, page in enumerate(reader.pages, start=1):
+            t = (page.extract_text() or "").strip()
+            if not t:
+                t = _ocr_pdf_page(raw_bytes, idx)
+            if t:
+                pages.append(t)
+        return "\n\n".join(pages)
     if ext == "docx":
         document = docx.Document(io.BytesIO(raw_bytes))
         parts = [p.text.strip() for p in document.paragraphs if p.text.strip()]
@@ -72,6 +177,9 @@ def _extract_plain_text(raw_bytes: bytes, filename: str) -> str:
                 if cells:
                     parts.append(" | ".join(cells))
         return "\n".join(parts)
+    if ext in ("png", "jpg", "jpeg", "webp"):
+        text, _ = _ocr_image_bytes(raw_bytes, filename)
+        return text
     if ext in ("json", "jsonl", "csv", "tsv"):
         return raw_bytes.decode("utf-8", errors="replace").strip()
     return ""
@@ -97,12 +205,13 @@ def parse_json(raw_bytes: bytes, filename: str) -> pd.DataFrame:
     text = raw_bytes.decode("utf-8", errors="replace").strip()
     data: Any = json.loads(text)
     if isinstance(data, list):
-        return pd.DataFrame(data)
+        chat_df = _flatten_openai_chat_records(data)
+        return chat_df if chat_df is not None else pd.DataFrame(data)
     if isinstance(data, dict):
-        # Support {"data": [...]} or {"records": [...]} wrappers
         for key in ("data", "records", "rows", "items", "examples"):
             if key in data and isinstance(data[key], list):
-                return pd.DataFrame(data[key])
+                chat_df = _flatten_openai_chat_records(data[key])
+                return chat_df if chat_df is not None else pd.DataFrame(data[key])
         return pd.DataFrame([data])
     raise ValueError("JSON root must be an array of objects or an object.")
 
@@ -111,7 +220,8 @@ def parse_json(raw_bytes: bytes, filename: str) -> pd.DataFrame:
 def parse_jsonl(raw_bytes: bytes, filename: str) -> pd.DataFrame:
     text = raw_bytes.decode("utf-8", errors="replace")
     records = [json.loads(line) for line in text.splitlines() if line.strip()]
-    return pd.DataFrame(records)
+    chat_df = _flatten_openai_chat_records(records)
+    return chat_df if chat_df is not None else pd.DataFrame(records)
 
 
 @registry.register("parquet")
@@ -125,12 +235,10 @@ def parse_parquet(raw_bytes: bytes, filename: str) -> pd.DataFrame:
 
 
 def _lines_to_dataframe(text: str, source_name: str) -> pd.DataFrame:
-    """Turn unstructured text/markdown into labeled or text-only rows."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
         return pd.DataFrame()
 
-    # Check if majority of lines follow "label<TAB>text" or "label: text"
     tab_pairs = [ln.split("\t", 1) for ln in lines if "\t" in ln]
     if len(tab_pairs) >= max(2, int(len(lines) * 0.7)):
         return pd.DataFrame(
@@ -154,7 +262,6 @@ def _lines_to_dataframe(text: str, source_name: str) -> pd.DataFrame:
             ]
         )
 
-    # Otherwise treat paragraphs or lines as text documents
     paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
     chunks = paragraphs if len(paragraphs) >= 2 else lines
     return pd.DataFrame(
@@ -174,8 +281,14 @@ def parse_pdf(raw_bytes: bytes, filename: str) -> pd.DataFrame:
     rows: list[dict[str, Any]] = []
     for page_num, page in enumerate(reader.pages, start=1):
         text = (page.extract_text() or "").strip()
-        if text:
-            rows.append({"text": text, "page": page_num, "source_file": filename})
+        if not text:
+            ocr_text = _ocr_pdf_page(raw_bytes, page_num)
+            text = (
+                ocr_text
+                if ocr_text
+                else f"[Scanned PDF page {page_num} — install tesseract-ocr for automatic OCR]"
+            )
+        rows.append({"text": text, "page": page_num, "source_file": filename})
     return pd.DataFrame(rows)
 
 
@@ -183,7 +296,6 @@ def parse_pdf(raw_bytes: bytes, filename: str) -> pd.DataFrame:
 def parse_docx(raw_bytes: bytes, filename: str) -> pd.DataFrame:
     document = docx.Document(io.BytesIO(raw_bytes))
     rows: list[dict[str, Any]] = []
-    # If the docx has a structured table with headers, prefer it
     if document.tables:
         first_table = document.tables[0]
         table_rows = [[c.text.strip() for c in r.cells] for r in first_table.rows]
@@ -198,11 +310,33 @@ def parse_docx(raw_bytes: bytes, filename: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+@registry.register("png", "jpg", "jpeg", "webp")
+def parse_image(raw_bytes: bytes, filename: str) -> pd.DataFrame:
+    text, ocr_status = _ocr_image_bytes(raw_bytes, filename)
+    return pd.DataFrame(
+        [{"text": text, "ocr_status": ocr_status, "source_file": filename}]
+    )
+
+
 @registry.register("zip")
 def parse_zip(raw_bytes: bytes, filename: str) -> pd.DataFrame:
-    """Extract labeled folder archives like refunds/doc1.pdf, bugs/issue.txt."""
+    """Extract labeled folder archives (refunds/doc1.pdf) or flat unlabeled document archives."""
     rows: list[dict[str, Any]] = []
-    supported_inner = {"txt", "md", "pdf", "docx", "csv", "tsv", "json", "jsonl"}
+    supported_inner = {
+        "txt",
+        "md",
+        "pdf",
+        "docx",
+        "csv",
+        "tsv",
+        "json",
+        "jsonl",
+        "png",
+        "jpg",
+        "jpeg",
+        "webp",
+    }
+    has_subfolders = False
 
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
         for info in zf.infolist():
@@ -216,32 +350,31 @@ def parse_zip(raw_bytes: bytes, filename: str) -> pd.DataFrame:
             if ext not in supported_inner:
                 continue
 
-            # Folder name right above file becomes the label
-            label = parts[-2] if len(parts) >= 2 else "unlabeled"
             file_bytes = zf.read(info.filename)
             text = _extract_plain_text(file_bytes, inner_name)
-            if text:
-                rows.append(
-                    {
-                        "text": text,
-                        "label": label,
-                        "source_file": info.filename,
-                    }
-                )
-    return pd.DataFrame(rows)
+            if not text:
+                continue
+            if len(parts) >= 2:
+                has_subfolders = True
+                rows.append({"text": text, "label": parts[-2], "source_file": info.filename})
+            else:
+                rows.append({"text": text, "source_file": info.filename})
+
+    df = pd.DataFrame(rows)
+    if not has_subfolders and "label" in df.columns:
+        df = df.drop(columns=["label"])
+    return df
 
 
 def extract_inference_inputs(
     raw_bytes: bytes, filename: str, feature_columns: list[str]
 ) -> list[dict[str, Any]]:
-    """Parse an uploaded file (CSV, JSONL, TXT, PDF, DOCX, etc.) into inference dicts."""
     df, _ = registry.parse(raw_bytes, filename)
     records: list[dict[str, Any]] = []
     for _, row in df.iterrows():
         row_dict = {k: (None if pd.isna(v) else v) for k, v in row.to_dict().items()}
         if len(feature_columns) == 1 and feature_columns[0] not in row_dict:
-            # Map 'text' or first string column to the model's single text feature
-            text_val = row_dict.get("text") or next(
+            text_val = row_dict.get("text") or row_dict.get("prompt") or next(
                 (str(v) for v in row_dict.values() if v is not None), ""
             )
             records.append({feature_columns[0]: text_val})

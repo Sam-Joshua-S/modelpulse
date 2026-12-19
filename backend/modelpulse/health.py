@@ -1,4 +1,4 @@
-"""Data Health Engine — scores dataset readiness and auto-cleans issues."""
+"""Data Health Engine — scores dataset readiness, detects unlabeled data & auto-cleans."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ from typing import Literal
 
 import pandas as pd
 
-from modelpulse.schemas import ColumnProfile, DataHealthReport, HealthIssue
+from modelpulse.extraction import is_json_extraction_target
+from modelpulse.schemas import ColumnProfile, DataHealthReport, HealthIssue, TaskType
 
 TARGET_NAME_HINTS = (
     "label",
@@ -21,6 +22,7 @@ TARGET_NAME_HINTS = (
     "status",
     "y",
 )
+META_COLS = {"source_file", "page", "ocr_status", "system_prompt"}
 
 
 def _infer_column_type(
@@ -36,7 +38,6 @@ def _infer_column_type(
         if unique <= 2 and set(non_null.unique()).issubset({0, 1}):
             return "boolean"
         return "numeric"
-    # Object / string column
     str_vals = non_null.astype(str)
     avg_len = float(str_vals.str.len().mean())
     unique_ratio = non_null.nunique() / max(len(non_null), 1)
@@ -47,14 +48,17 @@ def _infer_column_type(
 
 def suggest_target_and_task(
     df: pd.DataFrame, profiles: list[ColumnProfile]
-) -> tuple[
-    str | None,
-    Literal["text_classification", "tabular_classification", "tabular_regression"] | None,
-]:
-    if df.empty or len(df.columns) < 2:
-        return None, None
+) -> tuple[str | None, TaskType | None, bool]:
+    """Return (suggested_target, suggested_task, needs_labeling)."""
+    if df.empty:
+        return None, None, True
 
-    by_name = {p.name.lower(): p for p in profiles}
+    substantive = [p for p in profiles if p.name.lower() not in META_COLS]
+    if len(substantive) < 2:
+        # Unlabeled raw file (e.g. only 'text' + optional 'source_file'/'page')
+        return None, None, True
+
+    by_name = {p.name.lower(): p for p in substantive}
     suggested_target: str | None = None
 
     for hint in TARGET_NAME_HINTS:
@@ -63,31 +67,26 @@ def suggest_target_and_task(
             break
 
     if suggested_target is None:
-        # Pick the last low-cardinality column if available, else last column
-        for p in reversed(profiles):
-            if p.name.lower() != "source_file" and p.inferred_type in (
-                "categorical",
-                "boolean",
-            ):
+        for p in reversed(substantive):
+            if p.inferred_type in ("categorical", "boolean"):
                 suggested_target = p.name
                 break
     if suggested_target is None:
-        suggested_target = profiles[-1].name
+        suggested_target = substantive[-1].name
+
+    if is_json_extraction_target(df[suggested_target]):
+        return suggested_target, "json_extraction", False
 
     target_profile = next(p for p in profiles if p.name == suggested_target)
-    feature_profiles = [
-        p
-        for p in profiles
-        if p.name != suggested_target and p.name.lower() != "source_file"
-    ]
+    feature_profiles = [p for p in substantive if p.name != suggested_target]
 
     if target_profile.inferred_type == "numeric" and target_profile.unique_count > 12:
-        return suggested_target, "tabular_regression"
+        return suggested_target, "tabular_regression", False
 
     has_text_feature = any(p.inferred_type == "text" for p in feature_profiles)
     if has_text_feature and len(feature_profiles) <= 3:
-        return suggested_target, "text_classification"
-    return suggested_target, "tabular_classification"
+        return suggested_target, "text_classification", False
+    return suggested_target, "tabular_classification", False
 
 
 def analyze_health(
@@ -114,13 +113,25 @@ def analyze_health(
             )
         )
 
-    suggested_target, suggested_task = suggest_target_and_task(df, profiles)
+    suggested_target, suggested_task, needs_labeling = suggest_target_and_task(df, profiles)
     active_target = target_column if target_column in df.columns else suggested_target
 
     issues: list[HealthIssue] = []
     score = 100
 
-    # 1. Small dataset check
+    if needs_labeling:
+        score -= 25
+        issues.append(
+            HealthIssue(
+                code="unlabeled_dataset",
+                severity="warning",
+                title="No target label column detected yet",
+                detail="This file contains raw unlabeled documents or notes without a target answer column.",
+                recommendation="Use the Auto-Label & Rapid Review Studio below to bootstrap labels in seconds.",
+                affected_rows=row_count,
+            )
+        )
+
     if row_count < 30:
         score -= 22
         issues.append(
@@ -146,7 +157,6 @@ def analyze_health(
             )
         )
 
-    # 2. Missing values
     total_missing_cells = sum(p.missing_count for p in profiles)
     if total_missing_cells > 0:
         cols_with_missing = [p for p in profiles if p.missing_count > 0]
@@ -179,7 +189,6 @@ def analyze_health(
                 )
             )
 
-    # 3. Exact duplicate rows
     dup_mask = df.duplicated(keep="first")
     duplicate_rows = int(dup_mask.sum())
     if duplicate_rows > 0:
@@ -195,7 +204,6 @@ def analyze_health(
             )
         )
 
-    # 4. Conflicting labels & train/test leakage risk
     conflicting_label_rows = 0
     leakage_risk_rows = duplicate_rows
     class_imbalance_ratio: float | None = None
@@ -203,7 +211,7 @@ def analyze_health(
 
     if active_target and active_target in df.columns and col_count >= 2:
         feature_cols = [
-            c for c in df.columns if c != active_target and str(c).lower() != "source_file"
+            c for c in df.columns if c != active_target and str(c).lower() not in META_COLS
         ]
         if feature_cols:
             norm = df[feature_cols].fillna("").astype(str)
@@ -227,7 +235,6 @@ def analyze_health(
                     )
                 )
 
-            # Leakage risk: any repeated input key
             key_counts = key_series.value_counts()
             repeated_keys = set(key_counts[key_counts > 1].index)
             leakage_risk_rows = int(key_series.isin(repeated_keys).sum())
@@ -244,10 +251,10 @@ def analyze_health(
                     )
                 )
 
-        # 5. Class balance (for classification targets)
         target_profile = next(p for p in profiles if p.name == active_target)
-        if target_profile.inferred_type in ("categorical", "boolean") or (
-            target_profile.unique_count <= 12
+        if suggested_task != "json_extraction" and (
+            target_profile.inferred_type in ("categorical", "boolean")
+            or target_profile.unique_count <= 12
         ):
             counts = df[active_target].dropna().astype(str).value_counts()
             if len(counts) >= 2:
@@ -301,6 +308,7 @@ def analyze_health(
         underrepresented_classes=underrepresented_classes,
         suggested_target=suggested_target,
         suggested_task=suggested_task,
+        needs_labeling=needs_labeling,
         columns=profiles,
         issues=issues,
     )
@@ -309,7 +317,6 @@ def analyze_health(
 def clean_dataframe(
     df: pd.DataFrame, target_column: str | None = None
 ) -> tuple[pd.DataFrame, dict[str, int]]:
-    """Auto-clean dataset: drop empty targets, resolve conflicts, deduplicate, impute."""
     cleaned = df.copy()
     stats = {
         "dropped_missing_targets": 0,
@@ -318,30 +325,26 @@ def clean_dataframe(
         "imputed_values": 0,
     }
 
-    # 1. Drop empty targets
     if target_column and target_column in cleaned.columns:
         before = len(cleaned)
         cleaned = cleaned[cleaned[target_column].notna()]
         cleaned = cleaned[cleaned[target_column].astype(str).str.strip() != ""]
         stats["dropped_missing_targets"] = before - len(cleaned)
 
-    # 2. Drop exact duplicates
     before = len(cleaned)
     cleaned = cleaned.drop_duplicates().reset_index(drop=True)
     stats["dropped_duplicates"] = before - len(cleaned)
 
-    # 3. Resolve conflicting labels on identical feature inputs
     if target_column and target_column in cleaned.columns and len(cleaned.columns) >= 2:
         feature_cols = [
             c
             for c in cleaned.columns
-            if c != target_column and str(c).lower() != "source_file"
+            if c != target_column and str(c).lower() not in META_COLS
         ]
         if feature_cols:
             norm = cleaned[feature_cols].fillna("").astype(str)
             keys = norm.agg("||".join, axis=1)
             cleaned["_mp_key"] = keys
-            # For each key, pick the mode target label and keep first row
             grouped = cleaned.groupby("_mp_key")[target_column].nunique()
             conflict_keys = set(grouped[grouped > 1].index)
             if conflict_keys:
@@ -361,7 +364,6 @@ def clean_dataframe(
             stats["dropped_duplicates"] += before_dedup - len(cleaned)
             cleaned = cleaned.drop(columns=["_mp_key"]).reset_index(drop=True)
 
-    # 4. Impute remaining missing feature values cleanly
     for col in cleaned.columns:
         if col == target_column:
             continue

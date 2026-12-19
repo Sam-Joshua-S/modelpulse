@@ -10,10 +10,12 @@ import {
   Loader2,
   ShieldAlert,
   Sparkles,
+  Tags,
   UploadCloud,
   Wand2,
 } from "lucide-react";
 import type { DatasetDetail } from "@/lib/api";
+import { AutoLabelStudio } from "@/components/AutoLabelStudio";
 
 interface StageDropInspectProps {
   dataset: DatasetDetail | null;
@@ -21,10 +23,58 @@ interface StageDropInspectProps {
   onUpload: (file: File) => Promise<void>;
   onLoadSample: (sampleId: string) => Promise<void>;
   onClean: (datasetId: string) => Promise<void>;
+  onLabelsSaved: (updated: DatasetDetail) => void;
   onNext: () => void;
 }
 
-const FORMAT_BADGES = ["CSV", "XLSX", "PDF", "DOCX", "JSONL", "TXT", "ZIP"];
+const FORMAT_BADGES = [
+  "CSV",
+  "XLSX",
+  "PDF (OCR)",
+  "DOCX",
+  "OpenAI JSONL",
+  "PNG/JPG",
+  "TXT",
+  "ZIP",
+];
+
+const SAMPLES = [
+  {
+    id: "saas-support-tickets",
+    title: "SaaS Support Tickets",
+    badge: "Text · 5 queues",
+    badgeCls: "bg-indigo-50 text-indigo-700",
+    desc: "124 tickets with duplicates & a label conflict to test Data Health.",
+  },
+  {
+    id: "openai-4o-mini-migration",
+    title: "OpenAI 4o-mini Migration",
+    badge: "Chat JSONL",
+    badgeCls: "bg-violet-50 text-violet-700",
+    desc: "96 OpenAI fine-tune Chat-JSONL rows auto-flattened to replace 4o-mini.",
+  },
+  {
+    id: "unlabeled-customer-feedback",
+    title: "Unlabeled Raw Notes",
+    badge: "Auto-Label Studio",
+    badgeCls: "bg-amber-50 text-amber-800",
+    desc: "36 raw unlabeled customer notes — bootstrap labels with 1–9 hotkeys.",
+  },
+  {
+    id: "invoice-json-extraction",
+    title: "Invoice JSON Extraction",
+    badge: "Structured JSON",
+    badgeCls: "bg-sky-50 text-sky-700",
+    desc: "60 invoice snippets → schema JSON (vendor, amount, currency, category).",
+  },
+  {
+    id: "startup-churn-signals",
+    title: "Startup Churn Signals",
+    badge: "Tabular · 3 risks",
+    badgeCls: "bg-emerald-50 text-emerald-700",
+    desc: "154 B2B SaaS accounts with spend, logins, NPS & churn risk.",
+  },
+];
 
 export function StageDropInspect({
   dataset,
@@ -32,10 +82,12 @@ export function StageDropInspect({
   onUpload,
   onLoadSample,
   onClean,
+  onLabelsSaved,
   onNext,
 }: StageDropInspectProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
+  const [showLabeler, setShowLabeler] = useState(false);
 
   const handleFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -54,11 +106,12 @@ export function StageDropInspect({
         ? "text-amber-600 stroke-amber-500"
         : "text-rose-600 stroke-rose-500";
 
+  const needsLabeling = Boolean(health?.needs_labeling);
+
   return (
     <div className="space-y-6">
       {/* Top Upload + Sample Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Dropzone */}
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -71,7 +124,7 @@ export function StageDropInspect({
             void handleFiles(e.dataTransfer.files);
           }}
           onClick={() => inputRef.current?.click()}
-          className={`lg:col-span-7 rounded-2xl border-2 border-dashed p-7 transition-all cursor-pointer flex flex-col justify-between bg-white ${
+          className={`lg:col-span-6 rounded-2xl border-2 border-dashed p-6 transition-all cursor-pointer flex flex-col justify-between bg-white ${
             dragging
               ? "border-indigo-500 bg-indigo-50/40 shadow-md"
               : "border-slate-200 hover:border-indigo-400 hover:bg-slate-50/60"
@@ -81,7 +134,7 @@ export function StageDropInspect({
             ref={inputRef}
             type="file"
             className="hidden"
-            accept=".csv,.tsv,.xlsx,.xls,.json,.jsonl,.parquet,.txt,.md,.pdf,.docx,.zip"
+            accept=".csv,.tsv,.xlsx,.xls,.json,.jsonl,.parquet,.txt,.md,.pdf,.docx,.png,.jpg,.jpeg,.webp,.zip"
             onChange={(e) => void handleFiles(e.target.files)}
           />
           <div className="flex items-start gap-4">
@@ -94,14 +147,15 @@ export function StageDropInspect({
             </div>
             <div>
               <h2 className="text-base font-semibold text-slate-900">
-                Drop any business file to inspect &amp; train
+                Drop any labeled or unlabeled business file
               </h2>
               <p className="text-sm text-slate-500 mt-1">
-                Spreadsheets, JSONL exports, PDFs, Word docs, or a{" "}
+                Upload spreadsheets,{" "}
                 <span className="font-medium text-slate-700">
-                  labeled .ZIP folder
-                </span>{" "}
-                (e.g. <code className="text-xs bg-slate-100 px-1 py-0.5 rounded">refunds/*.pdf</code>).
+                  OpenAI fine-tune Chat-JSONL
+                </span>
+                , raw PDFs/DOCX/images (OCR), or a labeled/unlabeled{" "}
+                <code className="text-xs bg-slate-100 px-1 py-0.5 rounded">.zip</code>.
               </p>
             </div>
           </div>
@@ -111,7 +165,7 @@ export function StageDropInspect({
               {FORMAT_BADGES.map((fmt) => (
                 <span
                   key={fmt}
-                  className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600 border border-slate-200/70"
+                  className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-slate-100 text-slate-600 border border-slate-200/70"
                 >
                   {fmt}
                 </span>
@@ -124,59 +178,57 @@ export function StageDropInspect({
         </div>
 
         {/* One-Click Sample Datasets */}
-        <div className="lg:col-span-5 rounded-2xl bg-white border border-slate-200/80 p-5 flex flex-col justify-between shadow-2xs">
-          <div>
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-indigo-600 mb-3">
-              <Sparkles className="h-3.5 w-3.5" />
-              10-Second Sample Datasets
-            </div>
-            <div className="space-y-2.5">
+        <div className="lg:col-span-6 rounded-2xl bg-white border border-slate-200/80 p-5 shadow-2xs">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-indigo-600 mb-3">
+            <Sparkles className="h-3.5 w-3.5" />
+            10-Second Sample Datasets &amp; Migration Kits
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {SAMPLES.map((s) => (
               <button
+                key={s.id}
                 disabled={busy}
-                onClick={() => void onLoadSample("saas-support-tickets")}
-                className="w-full text-left p-3.5 rounded-xl border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/30 transition group disabled:opacity-60"
+                onClick={() => {
+                  setShowLabeler(false);
+                  void onLoadSample(s.id);
+                }}
+                className="text-left p-3 rounded-xl border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/30 transition group disabled:opacity-60"
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-slate-900 group-hover:text-indigo-700">
-                    SaaS Support Tickets
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-semibold text-slate-900 group-hover:text-indigo-700 truncate">
+                    {s.title}
                   </span>
-                  <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700">
-                    Text · 5 queues
+                  <span
+                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full shrink-0 ${s.badgeCls}`}
+                  >
+                    {s.badge}
                   </span>
                 </div>
-                <p className="text-xs text-slate-500 mt-1">
-                  124 customer tickets with duplicates &amp; a label conflict to test Data Health.
+                <p className="text-[11px] text-slate-500 mt-1 line-clamp-2">
+                  {s.desc}
                 </p>
               </button>
-
-              <button
-                disabled={busy}
-                onClick={() => void onLoadSample("startup-churn-signals")}
-                className="w-full text-left p-3.5 rounded-xl border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/30 transition group disabled:opacity-60"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-slate-900 group-hover:text-indigo-700">
-                    Startup Churn Signals
-                  </span>
-                  <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700">
-                    Tabular · 3 risks
-                  </span>
-                </div>
-                <p className="text-xs text-slate-500 mt-1">
-                  154 B2B SaaS accounts with spend, logins, NPS, and churn risk labels.
-                </p>
-              </button>
-            </div>
+            ))}
           </div>
         </div>
       </div>
+
+      {/* Auto-Label Studio when dataset is unlabeled OR toggled */}
+      {dataset && (needsLabeling || showLabeler) && (
+        <AutoLabelStudio
+          dataset={dataset}
+          onLabelsSaved={(updated) => {
+            setShowLabeler(false);
+            onLabelsSaved(updated);
+          }}
+        />
+      )}
 
       {/* Data Health Card */}
       {dataset && health && (
         <div className="rounded-2xl bg-white border border-slate-200/80 shadow-2xs overflow-hidden">
           <div className="p-6 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-5">
             <div className="flex items-center gap-5">
-              {/* Circular Score Ring */}
               <div className="relative h-24 w-24 shrink-0 flex items-center justify-center">
                 <svg className="h-24 w-24 -rotate-90" viewBox="0 0 100 100">
                   <circle
@@ -200,7 +252,9 @@ export function StageDropInspect({
                   />
                 </svg>
                 <div className="absolute inset-0 flex flex-col items-center justify-center">
-                  <span className={`text-2xl font-bold tabular-nums ${scoreColor.split(" ")[0]}`}>
+                  <span
+                    className={`text-2xl font-bold tabular-nums ${scoreColor.split(" ")[0]}`}
+                  >
                     {score}
                   </span>
                   <span className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
@@ -228,11 +282,10 @@ export function StageDropInspect({
                   {health.row_count} rows · {health.column_count} columns ·
                   Suggested target:{" "}
                   <span className="font-semibold text-slate-800">
-                    {health.suggested_target ?? "None"}
+                    {health.suggested_target ?? "Unlabeled (use Auto-Label Studio)"}
                   </span>
                 </p>
 
-                {/* Health Pill Metrics */}
                 <div className="flex flex-wrap gap-2 mt-3">
                   <span className="text-xs px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-slate-700 tabular-nums">
                     Duplicates: <strong>{health.duplicate_rows}</strong>
@@ -243,17 +296,21 @@ export function StageDropInspect({
                   <span className="text-xs px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-slate-700 tabular-nums">
                     Leakage Risk Rows: <strong>{health.leakage_risk_rows}</strong>
                   </span>
-                  {health.class_imbalance_ratio !== null && (
-                    <span className="text-xs px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-slate-700 tabular-nums">
-                      Balance Ratio: <strong>{health.class_imbalance_ratio}:1</strong>
-                    </span>
-                  )}
                 </div>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-              {health.issues.length > 0 && (
+              {!needsLabeling && (
+                <button
+                  onClick={() => setShowLabeler((s) => !s)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-700 text-xs font-semibold transition"
+                >
+                  <Tags className="h-3.5 w-3.5" />
+                  {showLabeler ? "Hide Labeler" : "Auto-Label Studio"}
+                </button>
+              )}
+              {health.issues.length > 0 && !needsLabeling && (
                 <button
                   disabled={busy}
                   onClick={() => void onClean(dataset.id)}
@@ -268,8 +325,9 @@ export function StageDropInspect({
                 </button>
               )}
               <button
+                disabled={needsLabeling}
                 onClick={onNext}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold shadow-xs transition"
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold shadow-xs transition disabled:opacity-40"
               >
                 Continue to Train
                 <ArrowRight className="h-4 w-4" />

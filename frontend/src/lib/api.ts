@@ -34,7 +34,9 @@ export interface DataHealthReport {
     | "text_classification"
     | "tabular_classification"
     | "tabular_regression"
+    | "json_extraction"
     | null;
+  needs_labeling?: boolean;
   columns: ColumnProfile[];
   issues: HealthIssue[];
 }
@@ -56,6 +58,27 @@ export interface DatasetSummary {
 export interface DatasetDetail extends DatasetSummary {
   health: DataHealthReport;
   preview_rows: Record<string, unknown>[];
+}
+
+export interface AutoLabelSuggestion {
+  row_index: number;
+  text: string;
+  suggested_label: string;
+  confidence: number;
+}
+
+export interface AutoLabelResponse {
+  dataset_id: string;
+  text_column: string;
+  mode: string;
+  candidate_labels: string[];
+  total_rows: number;
+  suggestions: AutoLabelSuggestion[];
+}
+
+export interface EnterpriseSettings {
+  pii_redaction_enabled: boolean;
+  drift_webhook_url: string | null;
 }
 
 export interface CandidateResult {
@@ -211,6 +234,47 @@ export const api = {
       `/api/datasets/${id}/clean`,
       { method: "POST" }
     ),
+  autoLabel: (
+    datasetId: string,
+    payload: {
+      text_column: string;
+      candidate_labels: string[];
+      mode?: "cpu" | "llm";
+      n_clusters?: number;
+      llm_base_url?: string;
+      llm_api_key?: string;
+      llm_model?: string;
+    }
+  ) =>
+    req<AutoLabelResponse>(`/api/datasets/${datasetId}/auto-label`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  saveLabels: (
+    datasetId: string,
+    targetColumn: string,
+    labels: Record<number, string>
+  ) =>
+    req<{ summary: Record<string, unknown>; dataset: DatasetDetail }>(
+      `/api/datasets/${datasetId}/labels`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target_column: targetColumn, labels }),
+      }
+    ),
+  exportBundleUrl: (
+    datasetId: string,
+    format: "chat" | "alpaca" | "sharegpt" = "chat"
+  ) => `${API_BASE}/api/datasets/${datasetId}/export-bundle?format=${format}`,
+  getEnterpriseSettings: () => req<EnterpriseSettings>("/api/settings/enterprise"),
+  updateEnterpriseSettings: (payload: Partial<EnterpriseSettings>) =>
+    req<EnterpriseSettings>("/api/settings/enterprise", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
   listModels: (datasetId?: string) =>
     req<ModelDetail[]>(
       datasetId ? `/api/models?dataset_id=${datasetId}` : "/api/models"
@@ -260,4 +324,5 @@ export const api = {
   retrain: (modelId: string) =>
     req<RetrainResponse>(`/api/models/${modelId}/retrain`, { method: "POST" }),
   reportUrl: (modelId: string) => `${API_BASE}/api/models/${modelId}/report`,
+  metricsUrl: () => `${API_BASE}/metrics`,
 };

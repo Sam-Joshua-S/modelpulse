@@ -6,6 +6,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+TaskType = Literal[
+    "text_classification",
+    "tabular_classification",
+    "tabular_regression",
+    "json_extraction",
+]
+
 
 class HealthIssue(BaseModel):
     code: str
@@ -36,9 +43,8 @@ class DataHealthReport(BaseModel):
     class_imbalance_ratio: float | None = None
     underrepresented_classes: list[str] = Field(default_factory=list)
     suggested_target: str | None = None
-    suggested_task: Literal[
-        "text_classification", "tabular_classification", "tabular_regression"
-    ] | None = None
+    suggested_task: TaskType | None = None
+    needs_labeling: bool = False
     columns: list[ColumnProfile] = Field(default_factory=list)
     issues: list[HealthIssue] = Field(default_factory=list)
 
@@ -62,12 +68,36 @@ class DatasetDetail(DatasetSummary):
     preview_rows: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class AutoLabelRequest(BaseModel):
+    text_column: str
+    candidate_labels: list[str] = Field(default_factory=list)
+    mode: Literal["cpu", "llm"] = "cpu"
+    n_clusters: int = 4
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
+    llm_model: str | None = None
+
+
+class SaveLabelsRequest(BaseModel):
+    target_column: str = "label"
+    labels: dict[int, str]
+
+
+class EnterpriseSettingsRequest(BaseModel):
+    pii_redaction_enabled: bool | None = None
+    drift_webhook_url: str | None = None
+
+
 class TrainRequest(BaseModel):
     dataset_id: str
     target_column: str
     model_name: str | None = None
     task_type: Literal[
-        "auto", "text_classification", "tabular_classification", "tabular_regression"
+        "auto",
+        "text_classification",
+        "tabular_classification",
+        "tabular_regression",
+        "json_extraction",
     ] = "auto"
 
 

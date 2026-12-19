@@ -1,15 +1,18 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
+  Activity,
+  Bell,
   CheckCircle2,
   Download,
   ExternalLink,
   GitBranch,
   RotateCcw,
+  ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { api, type ModelDetail } from "@/lib/api";
+import { api, type EnterpriseSettings, type ModelDetail } from "@/lib/api";
 
 interface StageLineageReportProps {
   models: ModelDetail[];
@@ -22,6 +25,34 @@ export function StageLineageReport({
   activeModel,
   onActivate,
 }: StageLineageReportProps) {
+  const [settings, setSettings] = useState<EnterpriseSettings>({
+    pii_redaction_enabled: false,
+    drift_webhook_url: "",
+  });
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    void api.getEnterpriseSettings().then((s) =>
+      setSettings({
+        pii_redaction_enabled: s.pii_redaction_enabled,
+        drift_webhook_url: s.drift_webhook_url || "",
+      })
+    );
+  }, []);
+
+  const handleSaveSettings = async () => {
+    const updated = await api.updateEnterpriseSettings({
+      pii_redaction_enabled: settings.pii_redaction_enabled,
+      drift_webhook_url: settings.drift_webhook_url || "",
+    });
+    setSettings({
+      pii_redaction_enabled: updated.pii_redaction_enabled,
+      drift_webhook_url: updated.drift_webhook_url || "",
+    });
+    setSavedNotice(true);
+    setTimeout(() => setSavedNotice(false), 2500);
+  };
+
   if (models.length === 0) {
     return (
       <div className="rounded-2xl bg-white border border-slate-200 p-10 text-center text-slate-500">
@@ -44,7 +75,7 @@ export function StageLineageReport({
               {activeModel.name} — v{activeModel.version} ({activeModel.best_candidate})
             </h3>
             <p className="text-xs text-indigo-100 max-w-2xl">
-              Exports a standalone HTML brief with baseline verdict, candidate benchmark, live drift status, cost savings, and error gallery — ready to share with founders or stakeholders.
+              Exports a standalone HTML brief with baseline verdict, candidate benchmark, live drift status, cost savings, and error gallery.
             </p>
           </div>
           <div className="flex items-center gap-2.5 shrink-0">
@@ -58,16 +89,86 @@ export function StageLineageReport({
               Open HTML Report
             </a>
             <a
-              href={api.reportUrl(activeModel.id)}
-              download={`modelpulse-${activeModel.id}-v${activeModel.version}.html`}
+              href={api.metricsUrl()}
+              target="_blank"
+              rel="noreferrer"
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-500/40 hover:bg-indigo-500/60 border border-white/20 text-white text-xs font-semibold transition"
             >
-              <Download className="h-3.5 w-3.5" />
-              Download HTML
+              <Activity className="h-3.5 w-3.5" />
+              Prometheus /metrics
             </a>
           </div>
         </div>
       )}
+
+      {/* Enterprise Guardrails Card */}
+      <div className="rounded-2xl bg-white border border-slate-200/80 p-6 shadow-2xs space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4.5 w-4.5 text-emerald-600" />
+            <h4 className="text-sm font-semibold text-slate-900">
+              Enterprise Guardrails &amp; Alerting
+            </h4>
+          </div>
+          {savedNotice && (
+            <span className="text-xs font-semibold text-emerald-700">
+              Saved!
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
+          <label className="md:col-span-5 flex items-center gap-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.pii_redaction_enabled}
+              onChange={(e) =>
+                setSettings((s) => ({
+                  ...s,
+                  pii_redaction_enabled: e.target.checked,
+                }))
+              }
+              className="h-4 w-4 accent-indigo-600 rounded"
+            />
+            <div>
+              <div className="text-xs font-semibold text-slate-900">
+                PII Redaction on Telemetry Traces
+              </div>
+              <div className="text-[11px] text-slate-500">
+                Masks emails, phones, SSNs, and card numbers before writing to SQLite.
+              </div>
+            </div>
+          </label>
+
+          <div className="md:col-span-5">
+            <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+              <Bell className="h-3 w-3 inline mr-1" />
+              Drift Alert Webhook URL (POST JSON)
+            </label>
+            <input
+              type="url"
+              value={settings.drift_webhook_url || ""}
+              onChange={(e) =>
+                setSettings((s) => ({
+                  ...s,
+                  drift_webhook_url: e.target.value,
+                }))
+              }
+              placeholder="https://hooks.slack.com/services/..."
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+          </div>
+
+          <div className="md:col-span-2">
+            <button
+              onClick={() => void handleSaveSettings()}
+              className="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition"
+            >
+              Save Policy
+            </button>
+          </div>
+        </div>
+      </div>
 
       {/* Version Timeline */}
       <div className="rounded-2xl bg-white border border-slate-200/80 p-6 shadow-2xs">
@@ -81,7 +182,11 @@ export function StageLineageReport({
         <div className="space-y-3">
           {models.map((m) => {
             const metricKey =
-              m.task_type === "tabular_regression" ? "r2" : "macro_f1";
+              m.task_type === "json_extraction"
+                ? "field_f1"
+                : m.task_type === "tabular_regression"
+                  ? "r2"
+                  : "macro_f1";
             const metricVal = m.best_metrics[metricKey] ?? 0;
             return (
               <div
