@@ -1,5 +1,9 @@
 # ModelPulse
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Cloudflare%20Workers-F38020?logo=cloudflare&logoColor=white)](https://sam-ai-suite.samjoshua.workers.dev)
+
+> 🚀 **Live Demo:** Try the interactive browser demo (ModelPulse + SkyBot) at **[sam-ai-suite.samjoshua.workers.dev](https://sam-ai-suite.samjoshua.workers.dev)** — no install required.
+
 **Any-File Model Studio with Auto-Labeling, OpenAI Fine-Tune Migration, Structured JSON Extraction & End-to-End Telemetry** — drop labeled or unlabeled business files, inspect data health, train CPU specialist models benchmarked against a baseline, graduate to GPU LLM fine-tuning with zero lock-in, and monitor live accuracy, latency, cost, and drift in one self-hostable studio.
 
 Built for non-technical founders, operations leads, and lean startups who have real business data but no ML engineering team.
