@@ -14,6 +14,20 @@ Built for non-technical founders, operations leads, and lean startups who have r
 6. **Model Heartbeat (End-to-End Telemetry, Drift & Retrain Loop):** Tracks p50/p95 latency, live vs. eval confidence drop, Total Variation class distribution drift, estimated cost saved vs. a frontier LLM, and inline human feedback (`✓ Correct` / `✎ Fix Label`) feeding **one-click `v(N+1)` retraining** on the exact same frozen eval set.
 7. **Enterprise-Readiness Baseline:** Optional `MODELPULSE_API_KEY` authentication on `/api/*`, live **PII redaction** toggle (masks emails, phones, SSNs, credit cards before writing traces), **drift alert webhooks** (`POST` JSON on `retrain_recommended`), and a **Prometheus `/metrics`** exposition endpoint.
 
+## Studio Walkthrough
+
+| 1. Drop & Inspect (Data Health) | 2. Train & Compare (Verdict & Leaderboard) |
+| --- | --- |
+| ![Drop & Inspect](docs/screenshots/01-drop-and-health.png) | ![Train & Compare](docs/screenshots/02-train-and-verdict.png) |
+
+| 3. Playground & REST API | 4. Model Heartbeat (Telemetry & Drift) |
+| --- | --- |
+| ![Playground & API](docs/screenshots/03-playground.png) | ![Model Heartbeat](docs/screenshots/04-telemetry-heartbeat.png) |
+
+| 5. Auto-Label & Rapid Review Studio | 6. OpenAI 4o-mini Migration & GPU Export |
+| --- | --- |
+| ![Auto-Label Studio](docs/screenshots/05-auto-label-studio.png) | ![OpenAI Migration & Export](docs/screenshots/06-openai-migration-and-export.png) |
+
 ## Quickstart (Local)
 
 ### 1. Backend (FastAPI + SQLite, CPU-only)
